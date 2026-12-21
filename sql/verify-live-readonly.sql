@@ -1,43 +1,46 @@
--- Run in Supabase SQL Editor as postgres after the three upgrade migrations.
+-- Run in Supabase SQL Editor as postgres after the four upgrade migrations.
 -- Owner-only READ ONLY metadata inspection: no fake users, role changes, writes,
 -- private row values, settings values, or routine bodies. SQL string literals
 -- in policy/constraint expressions are redacted; object names remain visible.
 -- This does not verify Supabase Auth/OAuth delivery.
 begin transaction read only;
 
--- Expected: both rows exist; rls_enabled = true; anonymous private read/write
--- and authenticated table-wide write = false. Authenticated SELECT is true,
--- constrained by the policies below; UPDATE is granted only on data/version.
+-- Expected: all three tables exist with RLS enabled; anonymous private read/write
+-- is false. Planner/member access stays policy-scoped. Service comments expose
+-- only approved select/insert columns and have no anonymous grants.
 select c.relname as table_name, c.relrowsecurity as rls_enabled,
   pg_catalog.has_table_privilege('anon', c.oid, 'SELECT') as anonymous_table_read,
   pg_catalog.has_any_column_privilege('anon', c.oid, 'SELECT') as anonymous_column_read,
   pg_catalog.has_table_privilege('anon', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE') as anonymous_table_write,
   pg_catalog.has_any_column_privilege('anon', c.oid, 'INSERT,UPDATE') as anonymous_column_write,
   pg_catalog.has_table_privilege('authenticated', c.oid, 'SELECT') as authenticated_read,
-  pg_catalog.has_table_privilege('authenticated', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE') as authenticated_table_write
+  pg_catalog.has_any_column_privilege('authenticated', c.oid, 'SELECT') as authenticated_column_read,
+  pg_catalog.has_table_privilege('authenticated', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE') as authenticated_table_write,
+  pg_catalog.has_any_column_privilege('authenticated', c.oid, 'INSERT,UPDATE') as authenticated_column_write
 from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-where n.nspname = 'public' and c.relname in ('gather_planners', 'gather_members')
+where n.nspname = 'public' and c.relname in ('gather_planners', 'gather_members', 'gather_service_comments')
 order by c.relname;
 
 -- Expected: only authenticated planner data/version columns have UPDATE.
 -- No member columns or planner identity/name columns are browser-writable.
 select c.relname as table_name, a.attname as column_name,
+  pg_catalog.has_column_privilege('authenticated', c.oid, a.attnum, 'SELECT') as authenticated_select,
+  pg_catalog.has_column_privilege('authenticated', c.oid, a.attnum, 'INSERT') as authenticated_insert,
   pg_catalog.has_column_privilege('authenticated', c.oid, a.attnum, 'UPDATE') as authenticated_update
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
-where n.nspname = 'public' and c.relname in ('gather_planners', 'gather_members')
+where n.nspname = 'public' and c.relname in ('gather_planners', 'gather_members', 'gather_service_comments')
 order by c.relname, a.attnum;
 
--- Expected: precisely three policies, all authenticated. Membership SELECT
--- uses auth.uid() for the caller's own status; planner SELECT/UPDATE use
--- gather_private.gather_can_access(id,false/true). No extra permissive policy.
+-- Expected: three original membership/planner policies and two authenticated
+-- service-comment policies. Planner/member permissions remain unchanged.
 -- Redact ordinary, doubled-quote, and backslash-escaped SQL string literals.
 select tablename, policyname, roles, cmd, permissive,
   pg_catalog.regexp_replace(qual, $literal$'(?:[^'\\]|\\.|'')*'$literal$, $replacement$'[redacted]'$replacement$, 'g') as qual,
   pg_catalog.regexp_replace(with_check, $literal$'(?:[^'\\]|\\.|'')*'$literal$, $replacement$'[redacted]'$replacement$, 'g') as with_check
 from pg_catalog.pg_policies
-where schemaname = 'public' and tablename in ('gather_planners', 'gather_members')
+where schemaname = 'public' and tablename in ('gather_planners', 'gather_members', 'gather_service_comments')
 order by tablename, policyname;
 
 -- Expected: all present with an empty search_path. Only public_planner grants
@@ -49,12 +52,17 @@ with expected(signature, returns_set, definer, anonymous_execute, authenticated_
   ('public.gather_request_access(uuid,text)', true, true, false, true),
   ('public.gather_list_members(uuid)', true, true, false, true),
   ('public.gather_review_member(uuid,uuid,text,text,timestamp with time zone)', true, true, false, true),
+  ('public.gather_respond_assignment(uuid,text,text,text,text)', false, true, false, true),
+  ('public.gather_read_planner(uuid)', false, true, false, true),
+  ('gather_private.gather_redact_contacts(jsonb)', false, false, false, false),
+  ('gather_private.gather_service_exists(uuid,text)', false, true, false, true),
   ('public.gather_check_version()', false, false, false, false),
   ('gather_private.gather_can_access(uuid,boolean)', false, true, false, true),
   ('gather_private.gather_lock_church(uuid)', false, true, false, false),
   ('gather_private.gather_member_write_guard()', false, true, false, false),
   ('gather_private.gather_authorize_planner_write(uuid)', false, true, false, true),
   ('gather_private.gather_planner_write_guard()', false, false, false, false),
+  ('gather_private.gather_set_comment_author()', false, true, false, false),
   ('gather_private.gather_valid_date(text)', false, false, false, false)
 )
 select e.signature, p.oid is not null as installed, p.proargnames as argument_names,
@@ -76,12 +84,11 @@ select role_name,
   pg_catalog.has_table_privilege(role_name, 'gather_private.gather_membership_locks', 'SELECT,INSERT,UPDATE,DELETE') as private_locks_access
 from (values ('anon'), ('authenticated')) roles(role_name);
 
--- Expected: gather_version, gather_planner_write_guard, and
--- gather_member_write_guard are enabled (O), with matching function names.
+-- Expected: planner/member write guards and the comment author trigger are enabled (O).
 select c.relname as table_name, t.tgname as trigger_name, t.tgenabled as enabled,
   t.tgfoid::regprocedure as function_signature
 from pg_catalog.pg_trigger t join pg_catalog.pg_class c on c.oid = t.tgrelid
-where t.tgrelid in ('public.gather_planners'::regclass, 'public.gather_members'::regclass)
+where t.tgrelid in ('public.gather_planners'::regclass, 'public.gather_members'::regclass, 'public.gather_service_comments'::regclass)
   and not t.tgisinternal
 order by c.relname, t.tgname;
 
@@ -111,8 +118,8 @@ from routines
 where proname like 'gather_%' or body ~ 'gather_(planners|members)'
 order by nspname, proname, oid;
 
--- Unknown/null church must return only empty allowlisted collections.
-select public.gather_public_planner(null) = '{"services":[],"songs":[]}'::jsonb as empty_null_public_response;
+-- Unknown/null church must return only the empty service allowlist.
+select public.gather_public_planner(null) = '{"services":[]}'::jsonb as empty_null_public_response;
 
 -- Aggregated legacy-data health only: no church IDs, names, contacts or notes.
 -- Nonzero counts need a private backup and owner review, not a reset or a bulk

@@ -218,9 +218,82 @@ do $$ begin
 end $$;
 '@ ('audit-upgrade-preservation-' + $pass)
     }
-    Invoke-SqlFile (Join-Path $PSScriptRoot 'verify-live-readonly.sql')
     Invoke-SqlFile (Join-Path $PSScriptRoot 'security-tests.sql')
     Invoke-SqlFile (Join-Path $PSScriptRoot 'public-security-tests.sql')
+
+    foreach ($pass in @(1, 2)) {
+        Invoke-SqlFile (Join-Path $repoRoot 'migrations\20261124_team_scheduling_and_service_comments.sql')
+        Invoke-SqlFile (Join-Path $repoRoot 'migrations\20261201_sabbath_workflow.sql')
+        Invoke-Sql @'
+do $$ begin
+  if exists ((select * from public.gather_planners except select * from public.gather_test_baseline)
+    union all (select * from public.gather_test_baseline except select * from public.gather_planners)) then
+    raise exception 'Sabbath migrations changed legacy planner JSON/version';
+  end if;
+  raise notice 'PASS: Sabbath migration/rerun preserves legacy planner documents and versions';
+end $$;
+'@ ('sabbath-migration-preservation-' + $pass)
+    }
+    Invoke-SqlFile (Join-Path $PSScriptRoot 'sabbath-security-tests.sql')
+    foreach ($pass in @(1, 2)) {
+        Invoke-SqlFile (Join-Path $repoRoot 'migrations\20261202_participants_contact_privacy.sql')
+        Invoke-Sql @'
+do $$ begin
+  if exists ((select * from public.gather_planners except select * from public.gather_test_baseline)
+    union all (select * from public.gather_test_baseline except select * from public.gather_planners)) then
+    raise exception 'Privacy migration changed existing planner data or version';
+  end if;
+  raise notice 'PASS: contact privacy migration/rerun preserves existing planner documents, contact values and versions';
+end $$;
+'@ ('contact-migration-preservation-' + $pass)
+    }
+    Invoke-SqlFile (Join-Path $PSScriptRoot 'contact-privacy-tests.sql')
+    Invoke-SqlFile (Join-Path $PSScriptRoot 'upgrade-existing-gather.sql')
+    Invoke-Sql @'
+do $$ begin
+  if exists ((select * from public.gather_planners except select * from public.gather_test_baseline)
+    union all (select * from public.gather_test_baseline except select * from public.gather_planners)) then
+    raise exception 'Complete upgrade bundle changed existing planner data/version';
+  end if;
+  if exists ((select * from public.gather_members except select * from public.gather_test_members_baseline)
+    union all (select * from public.gather_test_members_baseline except select * from public.gather_members)) then
+    raise exception 'Complete upgrade bundle changed existing membership roles/statuses/timestamps';
+  end if;
+  raise notice 'PASS: complete upgrade bundle preserves an upgraded church, admin membership and planner versions';
+end $$;
+'@ 'complete-bundle-rerun'
+    # Verify the single-file upgrade directly against the ORIGINAL schema too.
+    # Roles already exist cluster-wide; use only the auth schema portion here.
+    Invoke-Sql 'create database gather_upgrade_bundle;' 'bundle-test-database'
+    $dbArgs[-1] = 'gather_upgrade_bundle'
+    try {
+        $authSql = [System.IO.File]::ReadAllText((Join-Path $testRoot 'auth-mock.sql'))
+        $authSql = $authSql.Replace('create role anon noinherit;', '').Replace('create role authenticated noinherit;', '')
+        Invoke-Sql $authSql 'bundle-auth-mock'
+        Invoke-SqlFile (Join-Path $repoRoot 'setup.sql')
+        Invoke-SqlFile (Join-Path $testRoot 'legacy-fixtures.sql')
+        Invoke-SqlFile (Join-Path $PSScriptRoot 'upgrade-existing-gather.sql')
+        Invoke-SqlFile (Join-Path $PSScriptRoot 'upgrade-existing-gather.sql')
+        Invoke-Sql @'
+do $$ begin
+  if exists ((select * from public.gather_planners except select * from public.gather_test_baseline)
+    union all (select * from public.gather_test_baseline except select * from public.gather_planners)) then
+    raise exception 'Original-schema bundle upgrade changed legacy planner documents/versions';
+  end if;
+  if (select count(*) from public.gather_members where status='approved' and role in ('editor','viewer')) <> 2 then
+    raise exception 'Original-schema bundle upgrade failed to preserve legacy memberships';
+  end if;
+  if pg_catalog.to_regprocedure('public.gather_read_planner(uuid)') is null
+    or pg_catalog.to_regprocedure('public.gather_respond_assignment(uuid,text,text,text,text)') is null
+    or pg_catalog.to_regprocedure('gather_private.gather_valid_date(text)') is null then
+    raise exception 'Original-schema bundle upgrade is incomplete';
+  end if;
+  raise notice 'PASS: single-file upgrade/rerun succeeds from original schema and preserves legacy data';
+end $$;
+'@ 'original-schema-bundle-preservation'
+        Invoke-SqlFile (Join-Path $PSScriptRoot 'contact-privacy-tests.sql')
+    } finally { $dbArgs[-1] = 'postgres' }
+    Invoke-SqlFile (Join-Path $PSScriptRoot 'verify-live-readonly.sql')
 
     Invoke-Sql @'
 insert into auth.users(id, email, email_confirmed_at) values

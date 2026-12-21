@@ -2,14 +2,30 @@
   "name": "gather-worship-planner",
   "version": "1.0.0",
   "private": true,
-  "description": "Buildless Gather planner with public schedules, Supabase authentication, and church membership approval",
+  "type": "module",
+  "description": "Gather worship and ministry planner built with React, Vite, and Supabase",
   "scripts": {
-    "dev": "node scripts/dev-server.mjs",
-    "check": "node --check config.js && node --check planner.js && node --check render.js && node --check app.js && node --check auth.js && node --check access.js && node --check admin.js && node --check scripts/dev-server.mjs && node --check scripts/audit-secrets.mjs",
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build && node scripts/copy-client-files.mjs",
+    "preview": "vite preview --host 127.0.0.1",
+    "format": "prettier --write \"*.js\" \"*.md\" \"src/**/*.{js,jsx}\" \"scripts/**/*.mjs\" \"tests/**/*.mjs\" index.html style.css package.json .prettierrc.json vercel.json",
+    "check": "node --check config.js && node --check planner.js && node --check auth.js && node --check access.js && node --check src/lib/sabbath.js && node --check scripts/verify-sabbath-browser.mjs && node --check scripts/copy-client-files.mjs && node --check scripts/audit-secrets.mjs",
     "test": "node --test tests/*.test.mjs",
+    "test:browser": "node scripts/verify-sabbath-browser.mjs",
+    "test:sql": "powershell -NoProfile -ExecutionPolicy Bypass -File sql/test-local.ps1",
+    "sql:upgrade": "node scripts/build-upgrade.mjs",
     "audit:secrets": "node scripts/audit-secrets.mjs"
   },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.1.2",
+    "prettier": "^3.6.2",
+    "vite": "^8.3.5"
+  },
   "engines": {
-    "node": ">=22"
+    "node": "^20.19.0 || >=22.12.0"
   }
 }

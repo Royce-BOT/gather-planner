@@ -1,5 +1,6 @@
 .local-qa/
 node_modules/
+dist/
 .DS_Store
 .env
 .env.*
@@ -8,3 +9,5 @@ node_modules/
 backups/
 *.backup.json
 gather-backup*.json
+/artifacts/sabbath-qa/
+/.sabbath-sql-results.log
